@@ -1,0 +1,3 @@
+# Keep the RunPod template's CUDA-enabled torch. Do not reinstall torch blindly.
+transformers==4.51.3
+accelerate==1.6.0
