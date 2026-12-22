@@ -14,12 +14,28 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 MODES = ("grid", "heuristic", "oracle")
-PROMPT = (
-    "Answer the question using only the supplied table. "
-    "Use the table header context, including any supplied row or column paths. "
-    "Return only a JSON array of the answer values, with no explanation. "
-    "Preserve units or percentages when the question requires them."
-)
+PROMPTS = {
+    "v1": (
+        "Answer the question using only the supplied table. "
+        "Use the table header context, including any supplied row or column paths. "
+        "Return only a JSON array of the answer values, with no explanation. "
+        "Preserve units or percentages when the question requires them."
+    ),
+    "v2": (
+        "Answer the question using only the supplied table. "
+        "Use any supplied row and column header paths "
+        "to identify the relevant data cells. "
+        "Perform arithmetic when the question requires it. "
+        "Return only the answer values as a flat JSON array. "
+        "Every array element must be a number or a string. "
+        "Do not use nested arrays, dictionaries, Markdown, "
+        "or explanations. "
+        "If the question requests one value, return exactly "
+        "one value rather than all related table values. "
+        "Valid output examples: "
+        '[42.5], ["example"], ["red", "blue"].'
+    ),
+}
 
 def compact(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -55,19 +71,76 @@ def digest(path):
 def label(x):
     return "" if x is None else str(x).strip()
 
-def table_grid(table):
+def table_grid(table, repairs=None):
     texts = table["texts"]
+
+    if not texts or not any(texts):
+        raise ValueError("Empty table")
+
+    height = len(texts)
     width = max(map(len, texts))
-    matrix = [[label(c) for c in row] + [""] * (width - len(row)) for row in texts]
-    anchors = {(r,c):(r,c) for r in range(len(matrix)) for c in range(width)}
+
+    # Rectangular representation.
+    matrix = [
+        [label(c) for c in row]
+        + [""] * (width - len(row))
+        for row in texts
+    ]
+
+    anchors = {
+        (r, c): (r, c)
+        for r in range(height)
+        for c in range(width)
+    }
+
     for m in table.get("merged_regions", []):
-        r0,r1,c0,c1 = (m[k] for k in ("first_row","last_row","first_column","last_column"))
-        if not (0 <= r0 <= r1 < len(matrix) and 0 <= c0 <= c1 < width):
-            raise ValueError(f"Merge outside table: {m}")
-        for r in range(r0,r1+1):
-            for c in range(c0,c1+1):
-                anchors[r,c] = (r0,c0)
-                matrix[r][c] = matrix[r0][c0]
+        r0 = m["first_row"]
+        r1 = m["last_row"]
+        c0 = m["first_column"]
+        c1 = m["last_column"]
+
+        # Reject malformed coordinates.
+        if r0 < 0 or c0 < 0 or r1 < r0 or c1 < c0:
+            raise ValueError(
+                f"Malformed merge coordinates: {m}"
+            )
+
+        # The starting cell must be inside the matrix.
+        if r0 >= height or c0 >= width:
+            raise ValueError(
+                f"Merge anchor outside table: {m}"
+            )
+
+        clipped_r1 = min(r1, height - 1)
+        clipped_c1 = min(c1, width - 1)
+
+        # Detect and record repairs.
+        if clipped_r1 != r1 or clipped_c1 != c1:
+            if c0 >= len(texts[r0]):
+                raise ValueError(
+                    f"Overflowing merge has no source cell: {m}"
+                )
+
+            if repairs is not None:
+                repairs.append({
+                    "original": dict(m),
+                    "clipped": {
+                        "first_row": r0,
+                        "last_row": clipped_r1,
+                        "first_column": c0,
+                        "last_column": clipped_c1
+                    },
+                    "table_shape": [height, width]
+                })
+
+        # Fill the valid portion of the merged region.
+        anchor_value = matrix[r0][c0]
+
+        for r in range(r0, clipped_r1 + 1):
+            for c in range(c0, clipped_c1 + 1):
+                anchors[r, c] = (r0, c0)
+                matrix[r][c] = anchor_value
+
     return matrix, anchors
 
 def header_paths(table, matrix, anchors, source):
@@ -134,7 +207,8 @@ def max_depth(root):
     return depth(root,0)
 
 def make_table(table):
-    matrix, anchors = table_grid(table)
+    repairs = []
+    matrix, anchors = table_grid(table, repairs=repairs)
     gold = header_paths(table,matrix,anchors,"oracle")
     heuristic = header_paths(table,matrix,anchors,"heuristic")
     depth = max(max_depth(table["top_root"]), max_depth(table["left_root"]))
@@ -145,7 +219,12 @@ def make_table(table):
     texts = {"grid":grid}
     for name, paths in (("heuristic",heuristic),("oracle",gold)):
         texts[name] = grid + "\nHeader paths, ordered outermost to innermost; each item is [row,column,text]:\n" + compact(serialize_paths(paths,matrix))
-    return texts, depth, path_quality(heuristic,gold)
+    quality = path_quality(heuristic, gold)
+
+    quality["clipped_merge_regions"] = len(repairs)
+    quality["tables_with_clipped_merges"] = int(bool(repairs))
+
+    return texts, depth, quality
 
 def prepare(args):
     data = Path(args.data)
@@ -178,6 +257,29 @@ def prepare(args):
         atomic_json(Path(args.output).with_suffix(".errors.json"),errors)
         if not args.allow_bad_tables:
             raise SystemExit(f"{len(errors)} invalid samples; inspect errors JSON or explicitly allow exclusions.")
+    
+    excluded_overlap = 0
+
+    if args.exclude_manifest:
+        excluded_tables = {
+            str(r["table_id"])
+            for r in read_jsonl(args.exclude_manifest)
+        }
+
+        before = len(records)
+
+        records = [
+            r for r in records
+            if str(r["table_id"]) not in excluded_tables
+        ]
+
+        excluded_overlap = before - len(records)
+
+        print(
+            f"Excluded {excluded_overlap} questions "
+            f"from {len(excluded_tables)} previously used tables."
+        )
+    
     ids = [r["id"] for r in records]
     if len(ids) != len(set(ids)):
         raise ValueError("Duplicate sample ids")
@@ -200,17 +302,32 @@ def prepare(args):
     unique = {r["table_id"]:r["path_quality"] for r in records}
     totals = {k:sum(v[k] for v in unique.values()) for k in next(iter(unique.values()),{})}
     metrics = {**totals,"exact_path_rate":totals.get("exact_paths",0)/max(1,totals.get("annotated_paths",0))}
-    report = {"split":args.split,"seed":args.seed,"samples":len(records),
+    report = {"split":args.split,"seed":args.seed,"samples":len(records),"excluded_overlap": excluded_overlap,
               "tables":len(unique),"depth_counts":dict(collections.Counter(r["depth"] for r in records)),
               "excluded":len(errors),"path_quality_unique_tables":metrics,"manifest_sha256":digest(args.output)}
     atomic_json(Path(args.output).with_suffix(".meta.json"),report)
     print(json.dumps(report,indent=2))
 
-def messages(record, mode):
-    return [{"role":"user","content":PROMPT+"\n\n"+record["texts"][mode]+"\n\nQuestion: "+record["question"]}]
+def messages(record, mode, prompt_version="v2"):
+    return [
+        {
+            "role": "user",
+            "content": (
+                PROMPTS[prompt_version]
+                + "\n\n"
+                + record["texts"][mode]
+                + "\n\nQuestion: "
+                + record["question"]
+            ),
+        }
+    ]
 
-def input_ids(tokenizer, record, mode):
-    return tokenizer.apply_chat_template(messages(record,mode),tokenize=True,add_generation_prompt=True)
+def input_ids(tokenizer, record, mode, prompt_version="v2"):
+    return tokenizer.apply_chat_template(
+        messages(record, mode, prompt_version),
+        tokenize=True,
+        add_generation_prompt=True,
+    )
 
 def load_tokenizer(args):
     from transformers import AutoTokenizer
@@ -218,12 +335,44 @@ def load_tokenizer(args):
 
 def selection(args, tokenizer):
     eligible, excluded = [], []
+
     for row in read_jsonl(args.manifest):
-        lengths = {mode:len(input_ids(tokenizer,row,mode)) for mode in MODES}
-        if max(lengths.values()) + args.max_new_tokens > args.context:
-            excluded.append({"id":row["id"],"depth":row["depth"],"lengths":lengths})
+
+        lengths_by_prompt = {
+            version: {
+                mode: len(
+                    input_ids(
+                        tokenizer,
+                        row,
+                        mode,
+                        version,
+                    )
+                )
+                for mode in MODES
+            }
+            for version in PROMPTS
+        }
+
+        longest_input = max(
+            length
+            for lengths in lengths_by_prompt.values()
+            for length in lengths.values()
+        )
+
+        if longest_input + args.max_new_tokens > args.context:
+            excluded.append({
+                "id": row["id"],
+                "depth": row["depth"],
+                "lengths_by_prompt": lengths_by_prompt,
+            })
         else:
-            eligible.append((row,lengths))
+            eligible.append(
+                (
+                    row,
+                    lengths_by_prompt[args.prompt_version],
+                )
+            )
+
     return eligible, excluded
 
 def preflight(args):
@@ -308,7 +457,17 @@ def infer(args):
             random.Random(args.seed+int(hashlib.sha256(r["id"].encode()).hexdigest()[:8],16)).shuffle(order)
             for mode in order:
                 if (r["id"],mode) in done: continue
-                ids=torch.tensor([input_ids(tokenizer,r,mode)],device="cuda:0")
+                ids = torch.tensor(
+                    [
+                        input_ids(
+                            tokenizer,
+                            r,
+                            mode,
+                            args.prompt_version,
+                        )
+                    ],
+                    device="cuda:0",
+                )
                 t=time.monotonic()
                 gen=model.generate(input_ids=ids,attention_mask=torch.ones_like(ids),do_sample=False,
                                    max_new_tokens=args.max_new_tokens,pad_token_id=pad_id)
@@ -316,7 +475,12 @@ def infer(args):
                 continuation=gen[0,ids.shape[1]:]
                 prediction=tokenizer.decode(continuation,skip_special_tokens=True).strip()
                 row={"id":r["id"],"table_id":r["table_id"],"depth":r["depth"],"mode":mode,
-                     "prediction":prediction,"input_tokens":lengths[mode],"generated_tokens":len(continuation),
+                     "prediction":prediction,"input_tokens":lengths[mode],
+                     "generated_tokens":len(continuation), "prompt_version": args.prompt_version,
+                     "prompt_sha256": hashlib.sha256(
+                            PROMPTS[args.prompt_version].encode("utf-8")
+                        ).hexdigest(),
+                     "eligibility_prompt_versions": sorted(PROMPTS),
                      "seconds":time.monotonic()-t}
                 f.write(compact(row)+"\n"); f.flush(); os.fsync(f.fileno())
                 done.add((r["id"],mode))
@@ -335,12 +499,63 @@ def normalize(value):
     return ("text",s)
 
 def parse_prediction(text):
-    text=text.strip()
+    text = text.strip()
+
+    # Remove optional Markdown code fences.
     if text.startswith("```") and text.endswith("```"):
-        text=re.sub(r"^```(?:json)?\s*|\s*```$","",text,flags=re.I)
-    try: value=json.loads(text,parse_float=Decimal)
-    except (ValueError,TypeError): return None
-    return value if isinstance(value,list) and all(isinstance(v,(str,int,float,Decimal)) and not isinstance(v,bool) for v in value) else None
+        text = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            text,
+            flags=re.I,
+        )
+
+    try:
+        value = json.loads(
+            text,
+            parse_float=Decimal,
+        )
+    except (ValueError, TypeError):
+        return None
+
+    def unwrap(item):
+        """
+        Recover scalar answers from unambiguous
+        singleton containers.
+        """
+
+        while isinstance(item, (list, dict)):
+            if len(item) != 1:
+                return None
+
+            if isinstance(item, list):
+                item = item[0]
+            else:
+                item = next(iter(item.values()))
+
+        if isinstance(item, bool):
+            return None
+
+        if isinstance(item, (str, int, float, Decimal)):
+            return item
+
+        return None
+
+    # Require a JSON array at the top level.
+    if not isinstance(value, list):
+        return None
+
+    answers = []
+
+    for item in value:
+        scalar = unwrap(item)
+
+        if scalar is None:
+            return None
+
+        answers.append(scalar)
+
+    return answers
 
 def exact_match(prediction,answer):
     pred=parse_prediction(prediction)
@@ -394,10 +609,21 @@ def main():
     sub=p.add_subparsers(dest="command",required=True)
     a=sub.add_parser("prepare"); a.add_argument("--data",required=True); a.add_argument("--split",choices=["train","dev","test"],default="dev")
     a.add_argument("--limit",type=int,default=100); a.add_argument("--seed",type=int,default=42); a.add_argument("--output",required=True); a.add_argument("--allow-bad-tables",action="store_true"); a.set_defaults(fn=prepare)
+    a.add_argument(
+        "--exclude-manifest",
+        type=str,
+        default=None,
+        help="Exclude every table present in this manifest."
+    )
     for name,fn in (("preflight",preflight),("infer",infer)):
         a=sub.add_parser(name); a.add_argument("--manifest",required=True); a.add_argument("--model",required=True)
         a.add_argument("--revision",default="main",help="Pin a commit for reproducibility"); a.add_argument("--context",type=int,default=4096)
         a.add_argument("--max-new-tokens",type=int,default=64); a.add_argument("--output",required=True)
+        a.add_argument(
+            "--prompt-version",
+            choices=["v1", "v2"],
+            default="v2",
+        )
         if name=="infer":
             a.add_argument("--precision",choices=["4bit","bf16","fp16"],default="4bit"); a.add_argument("--max-minutes",type=float,default=0); a.add_argument("--seed",type=int,default=42)
         a.set_defaults(fn=fn)
